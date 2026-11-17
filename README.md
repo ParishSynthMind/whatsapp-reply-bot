@@ -28,6 +28,17 @@ cp .env.example .env   # fill in your Twilio credentials and trusted numbers
 
 Then point your Twilio WhatsApp sender's inbound webhook at `https://<your-public-url>/whatsapp` (a tool like Cloudflare Tunnel or ngrok works for exposing a local server during development).
 
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest   # offline: Twilio, the signature check and Claude are replaced with fakes
+```
+
+## AI disclosure (EU AI Act Article 50)
+
+The first reply each sender gets in a conversation starts with a line saying they are talking to an AI assistant (default: "I'm an AI assistant, not a person.", or "I'm an AI assistant for {BUSINESS_NAME}." if that is set). It is not repeated on later replies, and it is shown again when the Claude session starts fresh (a new conversation) or when a reply carrying it failed to send. The text is set with `AI_DISCLOSURE`; a blank value falls back to the default. It can only be switched off by setting `AI_DISCLOSURE_REMOVED_BY_WRITTEN_REQUEST` to a reference for the client's written request (date and who asked). This is covered by the offline tests, not a live WhatsApp number.
+
 ## Status
 
 Built and tested against simulated WhatsApp webhook requests: the signature check, the trusted-sender allowlist, session memory across messages and the failure handling all run as described. It has not been run against a live WhatsApp number. The provider-specific parts (signature check and sending the reply) sit in two short blocks of the webhook handler (the signature check and the send), so pointing it at another WhatsApp provider is a small change, not a rewrite.

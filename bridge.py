@@ -17,6 +17,18 @@ Env vars required:
   TRUSTED_WHATSAPP_NUMBERS     comma-separated whatsapp:+<E.164> numbers
                                 allowed to use the bot - anyone else is
                                 silently ignored, never replied to
+
+Optional:
+  BUSINESS_NAME                 used in the default AI disclosure line
+  AI_DISCLOSURE                 the line that tells the user they are
+                                talking to an AI (EU AI Act Article 50).
+                                Prefixed to the first reply each sender
+                                gets in a conversation. Blank means the
+                                default, it is never silently dropped.
+  AI_DISCLOSURE_REMOVED_BY_WRITTEN_REQUEST
+                                the ONLY way to switch the disclosure off:
+                                a recorded reference to the client's
+                                written request (date + who asked)
 """
 import os
 from datetime import datetime, timezone
@@ -39,6 +51,47 @@ TRUSTED_NUMBERS = {
     n.strip() for n in os.environ.get("TRUSTED_WHATSAPP_NUMBERS", "").split(",") if n.strip()
 }
 
+
+def resolve_ai_disclosure(env=os.environ) -> str:
+    """The AI disclosure line, or "" only when removal is on written record.
+
+    EU AI Act Article 50: people must be told they are talking to an AI.
+    Blanking AI_DISCLOSURE is not enough to remove it; it falls back to the
+    default unless AI_DISCLOSURE_REMOVED_BY_WRITTEN_REQUEST holds a reference.
+    """
+    if env.get("AI_DISCLOSURE_REMOVED_BY_WRITTEN_REQUEST", "").strip():
+        return ""
+    text = env.get("AI_DISCLOSURE", "").strip()
+    if text:
+        return text
+    business = env.get("BUSINESS_NAME", "").strip()
+    if business:
+        return f"I'm an AI assistant for {business}."
+    return "I'm an AI assistant, not a person."
+
+
+AI_DISCLOSURE = resolve_ai_disclosure()
+if not AI_DISCLOSURE:
+    print(
+        "AI disclosure removed by written request: "
+        + os.environ.get("AI_DISCLOSURE_REMOVED_BY_WRITTEN_REQUEST", "").strip()
+    )
+
+# Senders who have already been told they are talking to an AI in the current
+# conversation. All trusted senders share one Claude session, so when that
+# session starts fresh (no saved id, or a stale id was dropped) this is
+# cleared and everyone gets the disclosure again on their next reply.
+DISCLOSED_SENDERS: set[str] = set()
+
+
+def with_disclosure(sender: str, reply: str, fresh_session: bool) -> str:
+    if fresh_session:
+        DISCLOSED_SENDERS.clear()
+    if not AI_DISCLOSURE or sender in DISCLOSED_SENDERS:
+        return reply
+    return f"{AI_DISCLOSURE}\n\n{reply}"
+
+
 TEXT_DISCIPLINE = (
     "WHATSAPP SESSION (this is a live text conversation on someone's "
     "phone, not a terminal session): reply like a text message, not a "
@@ -58,8 +111,12 @@ def log_exchange(direction: str, text: str):
         f.write(f"\n**{ts} - {direction}:**\n{text}\n")
 
 
-async def ask_claude(message: str) -> str:
-    """One-shot query against a resumed (or fresh) persistent session."""
+async def ask_claude(message: str) -> tuple[str, bool]:
+    """One-shot query against a resumed (or fresh) persistent session.
+
+    Returns (reply text, fresh) where fresh is True when this reply started a
+    new session, i.e. a new conversation as far as the user is concerned.
+    """
     resume_id = None
     if SESSION_FILE.exists():
         resume_id = SESSION_FILE.read_text().strip() or None
@@ -77,6 +134,7 @@ async def ask_claude(message: str) -> str:
     except Exception:
         # stale/invalid saved session_id - fall back to a fresh one
         SESSION_FILE.unlink(missing_ok=True)
+        resume_id = None
         client = ClaudeSDKClient(options=make_options(None))
         await client.connect()
 
@@ -94,7 +152,7 @@ async def ask_claude(message: str) -> str:
                 new_session_id = getattr(msg, "session_id", None)
         if new_session_id:
             SESSION_FILE.write_text(new_session_id)
-        return reply_text.strip() or "(no text response)"
+        return reply_text.strip() or "(no text response)", resume_id is None
     finally:
         await client.disconnect()
 
@@ -121,7 +179,9 @@ async def whatsapp_webhook(request: Request, Body: str = Form(...), From: str = 
 
     log_exchange("Incoming", Body)
     try:
-        reply = await ask_claude(Body)
+        reply, fresh = await ask_claude(Body)
+        sender = From.strip()
+        reply = with_disclosure(sender, reply, fresh)
         log_exchange("Reply", reply)
     except Exception as e:
         # Never let a failure here surface as a 5xx - Twilio retries failed
@@ -137,6 +197,8 @@ async def whatsapp_webhook(request: Request, Body: str = Form(...), From: str = 
             to=From,
             body=reply,
         )
+        # Only counts as disclosed once it was actually delivered.
+        DISCLOSED_SENDERS.add(sender)
     except Exception as e:
         # The reply was generated and is sitting safely in whatsapp-log.md
         # even though delivery failed - never lose the content silently.
